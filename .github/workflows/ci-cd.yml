@@ -51,7 +51,7 @@ jobs:
 
       # e2e tải binary mongod thật (~80MB) ở lần đầu; cache lại cho các lần sau.
       - name: Cache binary mongod
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/mongodb-binaries
           # Phiên bản mongod chốt ở e2e/package.json (config.mongodbMemoryServer.version) nên
