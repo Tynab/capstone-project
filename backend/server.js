@@ -1,3 +1,5 @@
+import http from "node:http";
+import { randomUUID } from "node:crypto";
 import express from "express";
 import mongoose from "mongoose";
 import cors from "cors";
@@ -5,6 +7,8 @@ import helmet from "helmet";
 import dotenv from "dotenv";
 import logger from "./utils/logger.js";
 import { hasMailConfig } from "./services/smtpConfig.js";
+import { loadFileEnv } from "./config/fileEnv.js";
+import { createMetrics, routeLabel } from "./utils/metrics.js";
 
 import userRouter from "./routes/userRoute.js";
 import taskRouter from "./routes/taskRoute.js";
@@ -12,6 +16,9 @@ import forgotPasswordRouter from "./routes/forgotPassword.js";
 
 //app config
 dotenv.config();
+// Secret trong swarm đến từ file (JWT_SECRET_FILE, MONGO_URI_FILE...) — xem config/fileEnv.js.
+// Phải chạy TRƯỚC mọi chỗ đọc process.env.JWT_SECRET / MONGO_URI bên dưới.
+loadFileEnv();
 
 //dừng ngay nếu thiếu secret, thay vì để mọi request auth lỗi 500 khó hiểu
 if (!process.env.JWT_SECRET) {
@@ -39,7 +46,38 @@ if (process.env.TRUST_PROXY === "1") {
   app.set("trust proxy", 1);
 }
 
+const metrics = createMetrics();
+
 //middlewares
+// Mỗi request một dòng log JSON (method, route, status, thời gian, request id) và một
+// lần ghi metric. Trước đây backend không log request nào: có sự cố thì không biết request
+// nào lỗi, tỉ lệ lỗi bao nhiêu. /api/health bị bỏ qua vì healthcheck của Docker, swarm và
+// blackbox gọi nó vài giây một lần — log nó chỉ làm ngập log.
+app.use((req, res, next) => {
+  const start = process.hrtime.bigint();
+  // Request id: nhận từ proxy nếu có (dễ lần theo qua nhiều tầng), không thì tự sinh.
+  const requestId = String(req.headers["x-request-id"] || randomUUID()).slice(0, 64);
+  res.setHeader("X-Request-Id", requestId);
+  res.on("finish", () => {
+    const seconds = Number(process.hrtime.bigint() - start) / 1e9;
+    const route = routeLabel(req);
+    metrics.observe({ method: req.method, route, status: res.statusCode, seconds });
+    if (req.path === "/api/health") return;
+    logger.info(
+      JSON.stringify({
+        msg: "request",
+        requestId,
+        method: req.method,
+        route,
+        status: res.statusCode,
+        durationMs: Math.round(seconds * 1000),
+        ip: req.ip,
+      })
+    );
+  });
+  next();
+});
+
 // helmet đặt các header phòng thủ (X-Content-Type-Options, X-Frame-Options, CSP...).
 app.use(helmet());
 app.use(express.json());
@@ -97,9 +135,17 @@ mongoose.connect(process.env.MONGO_URI).then(
     }
 
     // Healthcheck: dùng cho HEALTHCHECK của image, healthcheck của swarm và
-    // blackbox-exporter. Chỉ trả trạng thái sống, không lộ thông tin nội bộ.
+    // blackbox-exporter. Chỉ trả trạng thái, không lộ thông tin nội bộ.
     // Đặt ngoài requireAuth vì probe không mang token.
-    app.get("/api/health", (_req, res) => res.json({ status: "ok" }));
+    // Kiểm cả kết nối DB: Mongo rớt SAU lúc khởi động thì mongoose tự nối lại và trong lúc
+    // đó mọi request cần DB đều lỗi 500 — health trả "ok" lúc ấy là nói dối cả swarm lẫn
+    // giám sát. readyState 1 = connected.
+    app.get("/api/health", (_req, res) => {
+      if (mongoose.connection.readyState !== 1) {
+        return res.status(503).json({ status: "db_unavailable" });
+      }
+      return res.json({ status: "ok" });
+    });
 
     //api endpoints
     app.use("/api/user", userRouter);
@@ -127,7 +173,59 @@ mongoose.connect(process.env.MONGO_URI).then(
     });
 
     //listen
-    app.listen(port, () => logger.info(`Listening on localhost:${port}`));
+    const server = app.listen(port, () => logger.info(`Listening on localhost:${port}`));
+
+    // Metric ở cổng RIÊNG, không nằm trên app: hostname API công khai qua Cloudflare Tunnel
+    // trỏ thẳng vào backend:8000, nên /metrics trên cổng app sẽ lộ ra Internet. Cổng này chỉ
+    // Prometheus trong overlay gọi tới (không publish, tunnel không route).
+    const metricsPort = Number(process.env.METRICS_PORT || 9464);
+    const metricsServer = http.createServer((req, res) => {
+      if (req.url !== "/metrics") {
+        res.writeHead(404).end();
+        return;
+      }
+      const mem = process.memoryUsage();
+      res.writeHead(200, { "Content-Type": "text/plain; version=0.0.4" });
+      res.end(
+        metrics.render({
+          app_db_up: { help: "1 nếu mongoose đang kết nối DB.", value: mongoose.connection.readyState === 1 ? 1 : 0 },
+          process_resident_memory_bytes: { help: "RSS của tiến trình.", value: mem.rss },
+          nodejs_heap_used_bytes: { help: "Heap V8 đang dùng.", value: mem.heapUsed },
+          process_uptime_seconds: { help: "Thời gian tiến trình đã chạy.", value: Math.round(process.uptime()) },
+        })
+      );
+    });
+    metricsServer.listen(metricsPort, () => logger.info(`Metrics on :${metricsPort}/metrics`));
+
+    // Tắt êm. node chạy PID 1 trong container, mà PID 1 KHÔNG có hành vi mặc định cho
+    // SIGTERM: không bắt tín hiệu thì nó bị bỏ qua, swarm chờ hết stop_grace_period (10s) rồi
+    // SIGKILL — mọi lần rolling update đều cắt ngang request đang chạy. Bắt SIGTERM: ngừng
+    // nhận kết nối mới, chờ request đang chạy xong, đóng DB rồi thoát 0.
+    let shuttingDown = false;
+    const shutdown = (signal) => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      logger.info(`Nhận ${signal}, đang tắt êm...`);
+      // Lưới an toàn: request treo cũng không giữ tiến trình quá 8s (dưới 10s của swarm).
+      setTimeout(() => {
+        logger.warn("Hết thời gian tắt êm, thoát cưỡng bức.");
+        process.exit(1);
+      }, 8000).unref();
+      metricsServer.close();
+      server.close(async () => {
+        try {
+          await mongoose.disconnect();
+        } catch (e) {
+          logger.warn("Đóng kết nối DB lỗi:", e.message);
+        }
+        logger.info("Đã tắt.");
+        process.exit(0);
+      });
+      // Đóng các kết nối keep-alive đang rảnh để server.close() không phải chờ chúng.
+      server.closeIdleConnections?.();
+    };
+    process.on("SIGTERM", () => shutdown("SIGTERM"));
+    process.on("SIGINT", () => shutdown("SIGINT"));
   },
   (err) => {
     // Không mở cổng khi chưa có DB. Trước đây server vẫn listen nên nó trông như

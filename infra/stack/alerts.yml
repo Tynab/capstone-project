@@ -1,0 +1,114 @@
+# Luật cảnh báo của lab. Prometheus đánh giá mỗi 15s, gửi sang Alertmanager (alertmanager.yml).
+# Ngưỡng chọn cho lab 2 node: đủ nhạy để thấy sự cố thật, `for:` đủ dài để không báo khi một
+# task đang được swarm thay trong lúc rolling update.
+groups:
+  - name: capstone-availability
+    rules:
+      - alert: SiteDown
+        expr: probe_success == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.instance }} không trả lời (blackbox)"
+          description: "Probe HTTP tới {{ $labels.instance }} thất bại liên tục 2 phút — người dùng đang thấy lỗi."
+
+      - alert: MongoDown
+        expr: mongodb_up == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "MongoDB không phản hồi exporter"
+          description: "mongodb_up = 0 trong 2 phút. Kiểm `docker service ps capstone_mongo` trên manager."
+
+      - alert: BackendDatabaseDisconnected
+        expr: app_db_up == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "Backend {{ $labels.instance }} mất kết nối DB"
+          description: "Replica này đang trả 503 ở /api/health và lỗi mọi request cần DB."
+
+      - alert: BackendReplicasLow
+        expr: count(up{job="backend"} == 1) < 2 or absent(up{job="backend"} == 1)
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Backend còn dưới 2 replica khoẻ"
+          description: "Prometheus chỉ scrape được {{ $value }} replica backend trong 5 phút."
+
+      - alert: ScrapeTargetDown
+        expr: up{job!="backend"} == 0
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Không scrape được {{ $labels.job }} / {{ $labels.instance }}"
+          description: "Target giám sát chết 5 phút — mất số liệu của thành phần này."
+
+  - name: capstone-app
+    rules:
+      - alert: HighErrorRate
+        expr: |
+          sum(rate(http_requests_total{job="backend",status=~"5.."}[5m]))
+            / sum(rate(http_requests_total{job="backend"}[5m])) > 0.05
+          and sum(rate(http_requests_total{job="backend"}[5m])) > 0.05
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Backend trả lỗi 5xx quá 5%"
+          description: "Tỉ lệ 5xx 5 phút gần nhất: {{ $value | humanizePercentage }}."
+
+      - alert: SlowRequests
+        expr: |
+          histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket{job="backend"}[5m]))) > 1
+          and sum(rate(http_request_duration_seconds_count{job="backend"}[5m])) > 0.05
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "p95 độ trễ backend trên 1 giây"
+          description: "p95 hiện tại: {{ $value | humanizeDuration }}."
+
+  - name: capstone-hosts
+    rules:
+      - alert: DiskSpaceLow
+        expr: |
+          node_filesystem_avail_bytes{mountpoint="/",fstype!~"tmpfs|vboxsf|overlay"}
+            / node_filesystem_size_bytes{mountpoint="/",fstype!~"tmpfs|vboxsf|overlay"} < 0.15
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "Đĩa / của {{ $labels.instance }} còn dưới 15%"
+          description: "Còn {{ $value | humanizePercentage }}. Mongo, Prometheus và log container cùng nằm trên đĩa này."
+
+      - alert: MemoryLow
+        expr: node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes < 0.10
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "RAM khả dụng của {{ $labels.instance }} dưới 10%"
+          description: "Còn {{ $value | humanizePercentage }} — sắp tới ngưỡng kernel giết tiến trình."
+
+  - name: capstone-backup
+    rules:
+      - alert: BackupMissing
+        expr: absent(mongo_backup_last_run_timestamp_seconds)
+        for: 30m
+        labels: { severity: warning }
+        annotations:
+          summary: "Không thấy metric backup MongoDB"
+          description: "Service mongo-backup không chạy, hoặc node-exporter không đọc được thư mục textfile."
+
+      - alert: BackupFailed
+        expr: mongo_backup_last_run_ok == 0
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "Lượt backup MongoDB gần nhất thất bại"
+          description: "Xem `docker service logs capstone_mongo-backup` trên manager."
+
+      - alert: BackupStale
+        expr: time() - mongo_backup_last_success_timestamp_seconds > 26 * 3600
+        for: 10m
+        labels: { severity: critical }
+        annotations:
+          summary: "Đã hơn 26 giờ không có backup MongoDB tốt"
+          description: "Backup tốt gần nhất cách đây {{ $value | humanizeDuration }}."

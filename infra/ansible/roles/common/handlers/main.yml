@@ -12,3 +12,10 @@
     name: capstone-docker-user-rules.service
     state: restarted
     daemon_reload: yes
+
+# Chỉ chạy khi daemon.json đổi (lần đầu áp xoay vòng log). Khởi động lại docker làm các task
+# swarm trên node này khởi động lại theo — restart_policy any của stack đưa chúng lên lại.
+- name: khởi động lại docker
+  service:
+    name: docker
+    state: restarted

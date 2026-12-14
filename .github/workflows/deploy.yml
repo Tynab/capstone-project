@@ -43,6 +43,10 @@ jobs:
     # Runner self-hosted nằm TRONG VM manager: GitHub-hosted runner không nhìn thấy IP
     # host-only 192.168.56.x, còn runner này vừa kéo được image vừa gọi được docker tại chỗ.
     runs-on: [self-hosted, swarm-manager]
+    # Environment "production": đặt Required reviewers + Deployment branches = main trong
+    # Settings → Environments thì mỗi lần deploy phải có người bấm duyệt và chỉ main được
+    # deploy. Chưa đặt luật gì thì environment chỉ ghi lịch sử deploy, không chặn gì.
+    environment: production
     # permissions: {} — job chỉ chạy /opt/capstone/deploy.sh tại chỗ (không checkout, không
     # gọi API GitHub), nên không cần GITHUB_TOKEN. Khai rỗng để token không được tiêm vào
     # job: runner này là máy ảo dùng chung với cụm swarm.

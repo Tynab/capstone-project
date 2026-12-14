@@ -54,8 +54,21 @@ Xem [.env.example](.env.example) — mỗi biến đều có ghi chú. Hai nhóm
   dùng `GMAIL_*` (phải là App Password). Thiếu cả hai thì API vẫn trả 200 nhưng không có
   mail nào được gửi — server cảnh báo lúc khởi động.
 - **`TRUST_PROXY`**: chỉ bật khi chạy sau reverse proxy, nếu không rate limit đếm sai IP.
+- **Bí mật qua file**: `JWT_SECRET`, `MONGO_URI`, `SMTP_PASS`, `GMAIL_PASSWORD` nhận được
+  dạng `NAME_FILE=/đường/dẫn` (docker secret). Swarm dùng cách này cho `MONGO_URI` và `JWT_SECRET`.
+
+## Vận hành
+
+- `/api/health` trả **503** khi mất kết nối MongoDB, nên healthcheck của container và
+  swarm thấy được replica hỏng (trước đây luôn 200).
+- Mỗi request ghi một dòng log JSON (method, route, status, thời gian, `requestId`). Header
+  `X-Request-Id` gửi lên được giữ nguyên và trả lại, để dò một request qua nginx và backend.
+- `/metrics` (định dạng Prometheus) ở cổng riêng `METRICS_PORT` (mặc định 9464): số request
+  và độ trễ theo route/status, `app_db_up`, RAM và heap.
+- Nhận SIGTERM/SIGINT thì ngừng nhận kết nối mới, chờ request đang chạy xong (tối đa 8s),
+  đóng MongoDB rồi thoát — rolling update không cắt request giữa chừng.
 
 ## Đóng gói & triển khai
 
-Image dựng từ [Dockerfile](Dockerfile) (2 stage, `node:24-slim`, chạy bằng user `node`,
+Image dựng từ [Dockerfile](Dockerfile) (2 stage, `node:24-slim` chốt theo digest, chạy bằng user `node`,
 healthcheck gọi `/api/health`). CI build và deploy lên swarm — xem [../infra/README.md](../infra/README.md).

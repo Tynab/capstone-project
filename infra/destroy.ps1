@@ -257,7 +257,7 @@ function Backup-Mongo {
     # không escape được nháy kép lồng nhau, lệnh sẽ bị cắt giữa chừng (đã biết rõ từ
     # trước). Mật khẩu Mongo thuần chữ-số (role app đảm bảo) nên $MONGO_URI mở rộng
     # không nháy vẫn an toàn — ký tự ? trong URI không khớp glob nào thì giữ nguyên.
-    $dumpCmd = 'sudo docker run --rm --network capstone --env-file /opt/capstone/.env mongo:6 sh -c ''mongodump --uri=$MONGO_URI --archive --gzip'' > ' +
+    $dumpCmd = 'sudo docker run --rm --network capstone --env-file /opt/capstone/.env mongo:8.0.40 sh -c ''mongodump --uri=$MONGO_URI --archive --gzip'' > ' +
                $remoteFile + ' && sudo gzip -t ' + $remoteFile
     Invoke-Vm "manager" $dumpCmd "mongodump + gzip -t trong VM (co the mat vai phut)"
 

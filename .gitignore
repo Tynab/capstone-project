@@ -38,6 +38,9 @@ infra/.env
 # Trạng thái máy ảo và file tạm của Vagrant/Ansible.
 .vagrant/
 *.retry
+# Bản backup MongoDB (service mongo-backup ghi ra đây qua thư mục chia sẻ /vagrant).
+# Chứa toàn bộ dữ liệu người dùng: không bao giờ commit.
+infra/backups/
 # Thư mục làm việc tạm của các phiên agent.
 .superpowers/
 

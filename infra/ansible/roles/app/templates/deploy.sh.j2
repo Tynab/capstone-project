@@ -2,8 +2,13 @@
 # Deploy stack lên swarm. Dùng CHUNG cho Ansible (lần đầu) và cho CI (các lần sau)
 # nên hành vi deploy giống hệt nhau ở mọi đường vào.
 #
-#   ./deploy.sh            -> deploy bản latest
-#   ./deploy.sh sha-abc1234 -> deploy đúng tag đó (cũng là cách rollback)
+#   ./deploy.sh          -> deploy lại ĐÚNG tag đang chạy (đọc state/deployed_tag); chỉ khi
+#                           chưa từng deploy tag nào (lần dựng đầu) mới dùng :latest
+#   ./deploy.sh abc1234  -> deploy đúng tag đó (cũng là cách rollback)
+#
+# Ngoài app, script này còn: tính hash cho config/secret (bất biến trong swarm), nâng MongoDB
+# từng bước khi dữ liệu còn ở featureCompatibilityVersion cũ, và đảm bảo user Mongo ít quyền
+# cho app/exporter tồn tại TRƯỚC khi backend mới khởi động.
 set -euo pipefail
 cd {{ app_dir }}
 
@@ -13,8 +18,21 @@ set -a
 . {{ app_dir }}/.env
 set +a
 
+# Tag đã deploy thành công gần nhất. Trước đây gọi không tham số (handler của Ansible làm
+# vậy mỗi lần provision) là deploy :latest — đang rollback về bản cũ mà sửa prometheus.yml rồi
+# provision là app bị đẩy lên latest âm thầm. Giờ không truyền tag thì giữ nguyên tag đang chạy.
+# Thư mục state do Ansible tạo (setgid, group docker ghi được) vì cả vagrant lẫn ghrunner ghi.
+STATE_FILE={{ app_dir }}/state/deployed_tag
 TAG="${1:-}"
+if [ -z "$TAG" ] && [ -s "$STATE_FILE" ]; then
+  TAG="$(tr -d '[:space:]' < "$STATE_FILE")"
+  echo "Không truyền tag -> giữ tag đang chạy: ${TAG}"
+fi
 if [ -n "$TAG" ]; then
+  if ! [[ "$TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]]; then
+    echo "LỖI: tag không hợp lệ: '${TAG}'"
+    exit 1
+  fi
   export BACKEND_IMAGE="${BACKEND_REPO}:${TAG}"
   export FRONTEND_IMAGE="${FRONTEND_REPO}:${TAG}"
 fi
@@ -22,11 +40,110 @@ fi
 # Tên config = hash nội dung (xem ghi chú ở cuối docker-stack.yml): config là bất biến nên nội
 # dung mới phải mang tên mới, nếu không `stack deploy` dừng với "only updates to Labels are allowed".
 cfg_hash() { sha256sum "$1" | cut -c1-12; }
-export CFG_PROMETHEUS_YML=$(cfg_hash prometheus.yml)
-export CFG_BLACKBOX_YML=$(cfg_hash blackbox.yml)
-export CFG_GRAFANA_DATASOURCE=$(cfg_hash grafana/provisioning/datasources/prometheus.yml)
-export CFG_GRAFANA_DASHBOARDS_PROVIDER=$(cfg_hash grafana/provisioning/dashboards/dashboards.yml)
-export CFG_GRAFANA_DASHBOARD_CAPSTONE=$(cfg_hash grafana/dashboards/capstone-overview.json)
+CFG_PROMETHEUS_YML=$(cfg_hash prometheus.yml); export CFG_PROMETHEUS_YML
+CFG_BLACKBOX_YML=$(cfg_hash blackbox.yml); export CFG_BLACKBOX_YML
+CFG_GRAFANA_DATASOURCE=$(cfg_hash grafana/provisioning/datasources/prometheus.yml); export CFG_GRAFANA_DATASOURCE
+CFG_GRAFANA_DASHBOARDS_PROVIDER=$(cfg_hash grafana/provisioning/dashboards/dashboards.yml); export CFG_GRAFANA_DASHBOARDS_PROVIDER
+CFG_GRAFANA_DASHBOARD_CAPSTONE=$(cfg_hash grafana/dashboards/capstone-overview.json); export CFG_GRAFANA_DASHBOARD_CAPSTONE
+CFG_PROMETHEUS_ALERTS=$(cfg_hash alerts.yml); export CFG_PROMETHEUS_ALERTS
+CFG_ALERTMANAGER_YML=$(cfg_hash alertmanager.yml); export CFG_ALERTMANAGER_YML
+CFG_BACKUP_SH=$(cfg_hash scripts/backup.sh); export CFG_BACKUP_SH
+
+# Secret của swarm cũng bất biến -> cùng cách đặt tên theo hash. Hash của file secret không lộ
+# nội dung (sha256, cắt 12 ký tự) nên xuất hiện trong tên secret là an toàn.
+SEC_MONGO_ROOT=$(cfg_hash secrets/mongo_root); export SEC_MONGO_ROOT
+SEC_MONGO_APP_URI=$(cfg_hash secrets/mongo_app_uri); export SEC_MONGO_APP_URI
+SEC_JWT_SECRET=$(cfg_hash secrets/jwt_secret); export SEC_JWT_SECRET
+SEC_GRAFANA_ADMIN=$(cfg_hash secrets/grafana_admin); export SEC_GRAFANA_ADMIN
+if [ -f secrets/cloudflare_tunnel_token ]; then
+  SEC_CLOUDFLARE_TUNNEL_TOKEN=$(cfg_hash secrets/cloudflare_tunnel_token); export SEC_CLOUDFLARE_TUNNEL_TOKEN
+fi
+
+# ----------------------------------------------------------------- MongoDB
+MONGO_SVC={{ stack_name }}_mongo
+MONGO_CLIENT_IMAGE="{{ mongo_image }}"
+
+# Chạy mongosh trong container tạm trên overlay, với thư mục secrets mount chỉ-đọc. Mật khẩu
+# root đọc từ file BÊN TRONG container, không đi qua tham số dòng lệnh (ps thấy được).
+mongo_sh() {
+  docker run --rm --network {{ stack_name }} -e MONGO_ROOT_USERNAME \
+    -v {{ app_dir }}/secrets:/s:ro -v {{ app_dir }}/scripts:/scripts:ro \
+    "$MONGO_CLIENT_IMAGE" mongosh --quiet "mongodb://mongo:27017/admin" "$@"
+}
+mongo_eval() {
+  mongo_sh --eval "db.getSiblingDB('admin').auth(process.env.MONGO_ROOT_USERNAME, require('fs').readFileSync('/s/mongo_root','utf8').trim()); $1"
+}
+wait_mongo() {
+  # $1 = số giây tối đa. Thành công khi đăng nhập root và ping được.
+  local i
+  for i in $(seq 1 $(( $1 / 5 ))); do
+    if mongo_eval "db.adminCommand({ping: 1})" >/dev/null 2>&1; then return 0; fi
+    sleep 5
+  done
+  echo "LỖI: MongoDB không sẵn sàng sau $1 giây."
+  return 1
+}
+backup_now() {
+  # Backup một lần trước khi nâng cấp, ra thư mục backup ngoài VM. Lỗi là DỪNG, không nâng.
+  local name
+  name="pre-upgrade-$1-$(date -u +%Y%m%d-%H%M%S).archive.gz"
+  echo "Backup trước khi nâng cấp -> {{ backup_host_dir }}/${name}"
+  mkdir -p {{ backup_host_dir }}
+  docker run --rm --network {{ stack_name }} -e MONGO_ROOT_USERNAME -e NAME="$name" \
+    -v {{ app_dir }}/secrets:/s:ro -v {{ backup_host_dir }}:/backups \
+    "$MONGO_CLIENT_IMAGE" bash -ec '
+      umask 077
+      printf "uri: \"mongodb://%s:%s@mongo:27017/?authSource=admin\"\n" \
+        "$MONGO_ROOT_USERNAME" "$(tr -d "\r\n" < /s/mongo_root)" > /tmp/d.yaml
+      mongodump --config=/tmp/d.yaml --archive="/backups/$NAME.partial" --gzip --quiet
+      gzip -t "/backups/$NAME.partial"
+      mv "/backups/$NAME.partial" "/backups/$NAME"'
+}
+mongo_step() {
+  # Đổi image mongo (stop-first, cùng volume) rồi nâng featureCompatibilityVersion.
+  # $1 = image, $2 = FCV đích.
+  echo "Nâng MongoDB: image $1, FCV -> $2"
+  docker service update --quiet --detach=false --image "$1" "$MONGO_SVC"
+  wait_mongo 300
+  mongo_eval "const r = db.adminCommand({setFeatureCompatibilityVersion: '$2', confirm: true}); if (!r.ok) throw new Error(JSON.stringify(r)); print('FCV = $2');"
+}
+# MongoDB không cho nhảy thẳng 6.0 -> 8.0: binary mới chỉ mở được dữ liệu có FCV bằng bản
+# major liền trước. Vì vậy: đọc FCV hiện tại, backup, rồi đi từng bước. Chạy lại an toàn: dừng
+# giữa chừng thì lần sau đọc FCV và đi tiếp từ đó. FCV đã đúng đích thì không làm gì.
+mongo_upgrade() {
+  if ! docker service inspect "$MONGO_SVC" >/dev/null 2>&1; then
+    echo "Chưa có service mongo (lần dựng đầu) -> không cần nâng cấp."
+    return 0
+  fi
+  wait_mongo 180
+  local fcv
+  fcv="$(mongo_eval "print(db.adminCommand({getParameter: 1, featureCompatibilityVersion: 1}).featureCompatibilityVersion.version)" | tail -1)"
+  echo "MongoDB featureCompatibilityVersion hiện tại: ${fcv}"
+  case "$fcv" in
+    "{{ mongo_target_fcv }}") return 0 ;;
+    6.0)
+      backup_now fcv6.0
+      mongo_step "{{ mongo_upgrade_step_image }}" 7.0
+      mongo_step "{{ mongo_image }}" 8.0 ;;
+    7.0)
+      backup_now fcv7.0
+      mongo_step "{{ mongo_image }}" 8.0 ;;
+    *)
+      echo "LỖI: featureCompatibilityVersion '${fcv}' không nằm trong lộ trình nâng cấp."
+      return 1 ;;
+  esac
+}
+ensure_mongo_users() {
+  mongo_sh --file /scripts/mongo-users.js
+}
+
+# Trước khi đụng tới app: nâng Mongo (nếu cần) và tạo user ít quyền, để backend mới (dùng
+# capstone_app) đăng nhập được ngay khi swarm thay task. Lần dựng đầu chưa có mongo thì làm
+# việc tạo user SAU khi stack lên (bên dưới).
+mongo_upgrade
+if docker service inspect "$MONGO_SVC" >/dev/null 2>&1; then
+  ensure_mongo_users
+fi
 
 echo "Deploy {{ stack_name }}: backend=${BACKEND_IMAGE} frontend=${FRONTEND_IMAGE}"
 # --prune: xoá service không còn trong file stack. Bắt buộc phải có vì tunnel là TUỲ CHỌN:
@@ -34,6 +151,11 @@ echo "Deploy {{ stack_name }}: backend=${BACKEND_IMAGE} frontend=${FRONTEND_IMAG
 # mặc định KHÔNG xoá service đã bị bỏ khỏi file — không có cờ này thì service connector cũ
 # vẫn chạy và phải gõ tay `docker service rm`, trái nguyên tắc "mọi thứ bằng IaC/script".
 docker stack deploy --prune -c {{ app_dir }}/docker-stack.yml {{ stack_name }}
+
+# Lần dựng đầu: mongo vừa được tạo, chờ nó nhận kết nối rồi tạo user. Backend khởi động lại
+# (restart_policy any) cho tới khi user có và đăng nhập được. Các lần sau lệnh này là no-op.
+wait_mongo 180
+ensure_mongo_users
 
 # Chờ các service hội tụ (tối đa 180s) trước khi kết luận.
 # Phải thấy ĐỦ REPLICA HAI LẦN LIÊN TIẾP mới kết luận. Lý do: ngay sau `stack deploy`,
@@ -121,5 +243,18 @@ fi
 for cfg in $(docker config ls --filter label=com.docker.stack.namespace={{ stack_name }} --format '{{ "{{" }}.Name{{ "}}" }}'); do
   if docker config rm "$cfg" >/dev/null 2>&1; then echo "Đã dọn config không còn dùng: $cfg"; fi
 done
+# Tương tự cho secret: `docker secret rm` từ chối secret đang được service dùng.
+for sec in $(docker secret ls --filter label=com.docker.stack.namespace={{ stack_name }} --format '{{ "{{" }}.Name{{ "}}" }}'); do
+  if docker secret rm "$sec" >/dev/null 2>&1; then echo "Đã dọn secret không còn dùng: $sec"; fi
+done
+
+# Ghi lại tag vừa deploy xanh (file tạm + mv: vagrant và ghrunner thay nhau ghi, mv chỉ cần
+# quyền ghi thư mục). Lần deploy không tag kế tiếp sẽ giữ đúng tag này.
+if [ -n "$TAG" ]; then
+  tmp_state="$(mktemp {{ app_dir }}/state/.deployed_tag.XXXXXX)"
+  echo "$TAG" > "$tmp_state"
+  chmod 0664 "$tmp_state"
+  mv -f "$tmp_state" "$STATE_FILE"
+fi
 
 exit 0

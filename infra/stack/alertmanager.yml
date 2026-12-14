@@ -1,0 +1,30 @@
+# Alertmanager của lab. Mặc định gửi mail về mailpit (SMTP giả trong stack) để không cần
+# credentials ngoài: mở http://192.168.56.10:8025 là thấy cảnh báo.
+# Muốn nhận thật: đổi khối `email_configs` (smarthost Gmail/SendGrid...) hoặc thêm
+# `telegram_configs` / `webhook_configs` — nhớ đưa token qua docker secret, không ghi vào đây.
+global:
+  smtp_smarthost: "mailpit:1025"
+  smtp_from: "alertmanager@capstone.local"
+  smtp_require_tls: false
+
+route:
+  receiver: lab-mail
+  group_by: [alertname, instance]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    - matchers: [severity="critical"]
+      receiver: lab-mail
+      repeat_interval: 1h
+
+receivers:
+  - name: lab-mail
+    email_configs:
+      - to: "ops@capstone.local"
+        send_resolved: true
+
+# Mongo chết thì mọi replica backend cũng mất DB: chỉ báo MongoDown, khỏi báo thêm từng replica.
+inhibit_rules:
+  - source_matchers: [alertname="MongoDown"]
+    target_matchers: [alertname="BackendDatabaseDisconnected"]

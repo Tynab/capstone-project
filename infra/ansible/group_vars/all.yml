@@ -25,3 +25,18 @@ frontend_host: "capstone.{{ public_domain }}"
 lab_hostnames:
   swarm_manager: swarm-manager
   swarm_worker: swarm-worker
+
+# MongoDB: ghim bản vá + digest. Đổi bản ở đây là đủ (stack, backup và bước nâng cấp trong
+# deploy.sh cùng đọc biến này). mongo_upgrade_step_image là bản 7.0 trung gian: MongoDB
+# không cho nhảy thẳng 6.0 -> 8.0, phải qua 7.0 và nâng featureCompatibilityVersion từng bước.
+# e2e/package.json (config.mongodbMemoryServer.version) phải cùng bản với mongo_image để CI
+# test đúng bản prod.
+mongo_image: "mongo:8.0.40@sha256:a41c17abd625b1417858c7c316906cf295f219a8d2fa19340b96be04b3233908"
+mongo_target_fcv: "8.0"
+mongo_upgrade_step_image: "mongo:7.0.50@sha256:3210401160ca092340cc794e2c26a428032b9b7b17cefc96a7e347d894bb1e02"
+
+# Backup MongoDB ghi vào synced folder /vagrant (= thư mục repo trên máy Windows), tức là
+# nằm NGOÀI VM. Thư mục này đã nằm trong .gitignore.
+backup_host_dir: /vagrant/infra/backups
+# node-exporter đọc file *.prom ở đây (collector textfile); mongo-backup ghi metric vào.
+node_exporter_textfile_dir: /var/lib/node_exporter/textfile

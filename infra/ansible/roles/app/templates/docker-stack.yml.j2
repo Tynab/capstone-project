@@ -24,13 +24,46 @@ secrets:
   portainer_admin:
     # File do Ansible sinh và đặt quyền 0640 group docker (xem role app).
     file: ./secrets/portainer_admin
+  # Secret của app đi qua docker secrets (mount thành file ở /run/secrets), KHÔNG qua biến
+  # môi trường: biến môi trường của service hiện nguyên trong `docker service inspect` và
+  # trong Portainer, ai xem được UI là đọc được JWT_SECRET và mật khẩu DB.
+  # Secret của swarm BẤT BIẾN như config (đổi nội dung = "only updates to Labels are allowed"),
+  # nên tên mang hash nội dung do deploy.sh tính — cùng cách với khối configs cuối file.
+  mongo_root:
+    name: {{ stack_name }}_mongo_root_${SEC_MONGO_ROOT:?chay qua deploy.sh}
+    file: ./secrets/mongo_root
+  mongo_app_uri:
+    name: {{ stack_name }}_mongo_app_uri_${SEC_MONGO_APP_URI:?chay qua deploy.sh}
+    file: ./secrets/mongo_app_uri
+  jwt_secret:
+    name: {{ stack_name }}_jwt_secret_${SEC_JWT_SECRET:?chay qua deploy.sh}
+    file: ./secrets/jwt_secret
+  grafana_admin:
+    name: {{ stack_name }}_grafana_admin_${SEC_GRAFANA_ADMIN:?chay qua deploy.sh}
+    file: ./secrets/grafana_admin
+{% if cloudflare_tunnel_enabled %}
+  cloudflare_tunnel_token:
+    name: {{ stack_name }}_cloudflare_tunnel_token_${SEC_CLOUDFLARE_TUNNEL_TOKEN:?chay qua deploy.sh}
+    file: ./secrets/cloudflare_tunnel_token
+{% endif %}
 
 services:
   mongo:
-    image: mongo:6
+    # Ghim bản vá + digest (biến mongo_image ở group_vars/all.yml). Trước đây là `mongo:6`:
+    # dòng 6.0 hết hỗ trợ từ 31/07/2025 và tag trôi theo bản vá mới mỗi lần node kéo lại image.
+    # Nâng từ dữ liệu 6.0 lên bản này do deploy.sh làm từng bước 6.0 -> 7.0 -> 8.0 (xem đó).
+    image: {{ mongo_image }}
+    # Cache WiredTiger mặc định là 50% (RAM - 1GB) của MÁY, không biết tới giới hạn của
+    # container: trên VM 4GB nó chiếm ~1.5GB và đụng limit bên dưới là bị OOM kill.
+    command: ["--wiredTigerCacheSizeGB", "0.5"]
     environment:
       MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USERNAME}
-      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD}
+      # Chỉ dùng ở lần khởi tạo volume RỖNG; tài khoản root chỉ dành cho quản trị và backup.
+      # App và exporter dùng user riêng ít quyền (deploy.sh tạo — xem scripts/mongo-users.js).
+      MONGO_INITDB_ROOT_PASSWORD_FILE: /run/secrets/mongo_root
+    secrets:
+      - source: mongo_root
+        target: mongo_root
     volumes:
       - mongo_data:/data/db
     # mongod cảnh báo "Soft rlimits for open file descriptors too low" (1024, khuyến nghị
@@ -45,6 +78,11 @@ services:
       # Ghim vào worker để dữ liệu nằm một chỗ cố định và manager nhẹ tải.
       placement:
         constraints: [node.role == worker]
+      resources:
+        limits:
+          memory: 1536M
+        reservations:
+          memory: 512M
       # condition: any (mặc định của swarm), KHÔNG phải on-failure. on-failure chỉ thay task khi
       # container thoát mã KHÁC 0 — mà mongod, nginx, mailpit đều thoát mã 0 khi nhận SIGTERM lúc
       # node tắt sạch (vagrant halt / tắt Windows). Task đó thành "Complete" và swarm KHÔNG tạo task
@@ -59,9 +97,13 @@ services:
   backend:
     image: ${BACKEND_IMAGE}
     environment:
-      MONGO_URI: ${MONGO_URI}
-      JWT_SECRET: ${JWT_SECRET}
+      # Đọc từ file secret (backend/config/fileEnv.js). MONGO_URI giờ là user capstone_app
+      # chỉ có readWrite trên db todo, không còn là root.
+      MONGO_URI_FILE: /run/secrets/mongo_app_uri
+      JWT_SECRET_FILE: /run/secrets/jwt_secret
       PORT: "8000"
+      # Cổng metric riêng, chỉ Prometheus trong overlay gọi tới (không publish, tunnel không route).
+      METRICS_PORT: "9464"
       FRONTEND_URL: ${FRONTEND_URL}
       CORS_ORIGIN: ${CORS_ORIGIN}
       TRUST_PROXY: ${TRUST_PROXY}
@@ -69,12 +111,22 @@ services:
       SMTP_HOST: ${SMTP_HOST}
       SMTP_PORT: ${SMTP_PORT}
       SMTP_SECURE: ${SMTP_SECURE}
+    secrets:
+      - source: mongo_app_uri
+        target: mongo_app_uri
+      - source: jwt_secret
+        target: jwt_secret
     networks: [capstone]
     deploy:
       replicas: 2
       placement:
         preferences:
           - spread: node.id
+      resources:
+        limits:
+          memory: 384M
+        reservations:
+          memory: 128M
       # start-first + rollback: cập nhật hỏng thì swarm tự quay về bản cũ.
       # monitor phải LỚN HƠN start-period của healthcheck (20s) + interval (15s):
       # mặc định của swarm là 5s, quá ngắn nên task mới bị coi là hỏng trước khi
@@ -105,6 +157,9 @@ services:
       placement:
         preferences:
           - spread: node.id
+      resources:
+        limits:
+          memory: 64M
       update_config:
         order: start-first
         failure_action: rollback
@@ -116,7 +171,7 @@ services:
   # SMTP giả cho lab: nhận mọi mail để demo được luồng quên mật khẩu mà không
   # cần credentials thật. Xem UI ở cổng 8025.
   mailpit:
-    image: axllent/mailpit
+    image: axllent/mailpit:v1.35.1@sha256:1f1a10999bb1ff72519f4d2693b1e08d878dd90f3beeb6abb5ecf1889f960721
     # Hộp thư này chứa MỌI mail reset mật khẩu của app công khai, mà mạng host-only
     # 192.168.56.0/24 dùng chung với project khác -> cổng 8025 nằm trong danh sách bị
     # luật DOCKER-USER chặn theo nguồn (xem ghi chú ở prometheus).
@@ -129,6 +184,45 @@ services:
       replicas: 1
       placement:
         constraints: [node.role == manager]
+      resources:
+        limits:
+          memory: 128M
+      restart_policy:
+        condition: any
+
+  # ------------------------------- backup -------------------------------
+  # Backup MongoDB hằng ngày (trước đây chỉ có backup khi chạy destroy). Chi tiết ở
+  # infra/stack/scripts/backup.sh: mongodump -> kiểm gzip -> khôi phục thử vào một mongod tạm
+  # -> giữ BACKUP_KEEP_DAILY bản ngày + BACKUP_KEEP_WEEKLY bản Chủ nhật -> ghi metric cho
+  # Prometheus (cảnh báo khi quá 26 giờ không có backup tốt).
+  # Thư mục đích là /vagrant/... = thư mục repo trên máy Windows (synced folder), tức là NẰM
+  # NGOÀI VM: hỏng VM hay destroy nhầm vẫn còn backup.
+  mongo-backup:
+    image: {{ mongo_image }}
+    entrypoint: ["bash", "/scripts/backup.sh"]
+    environment:
+      MONGO_ROOT_USERNAME: ${MONGO_ROOT_USERNAME}
+      BACKUP_HOUR_UTC: "19"
+      BACKUP_KEEP_DAILY: "7"
+      BACKUP_KEEP_WEEKLY: "4"
+    secrets:
+      - source: mongo_root
+        target: mongo_root
+    configs:
+      - source: backup_sh
+        target: /scripts/backup.sh
+        mode: 0444
+    volumes:
+      - {{ backup_host_dir }}:/backups
+      - {{ node_exporter_textfile_dir }}:/textfile
+    networks: [capstone]
+    deploy:
+      replicas: 1
+      placement:
+        constraints: [node.role == manager]
+      resources:
+        limits:
+          memory: 768M
       restart_policy:
         condition: any
 
@@ -138,6 +232,8 @@ services:
     command:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.retention.time=15d
+      # Giữ cả trần dung lượng: retention theo ngày không chặn được đĩa đầy khi số series tăng.
+      - --storage.tsdb.retention.size=2GB
     volumes:
       - prom_data:/prometheus
     # Cổng publish kiểu ingress KHÔNG giới hạn được theo nguồn: Docker DNAT gói tin ở
@@ -155,17 +251,50 @@ services:
       - source: prometheus_yml
         target: /etc/prometheus/prometheus.yml
         mode: 0444
+      - source: prometheus_alerts
+        target: /etc/prometheus/alerts.yml
+        mode: 0444
     deploy:
       replicas: 1
       placement:
         constraints: [node.role == manager]
+      resources:
+        limits:
+          memory: 512M
+
+  # Gửi cảnh báo. Trước đây Prometheus/Grafana đo đủ thứ nhưng không báo cho ai — chỉ có ích
+  # khi có người đang nhìn dashboard. Mặc định mail cảnh báo về mailpit của lab (xem ở :8025),
+  # không cần credentials ngoài; đổi receiver trong infra/stack/alertmanager.yml để gửi thật.
+  alertmanager:
+    image: prom/alertmanager:v0.35.1@sha256:4e3d029e69c7f61dd53a2b31a3dc427a2b81736cffca185c0854075e07969e36
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+    configs:
+      - source: alertmanager_yml
+        target: /etc/alertmanager/alertmanager.yml
+        mode: 0444
+    networks: [capstone]
+    deploy:
+      replicas: 1
+      placement:
+        constraints: [node.role == manager]
+      resources:
+        limits:
+          memory: 64M
+      restart_policy:
+        condition: any
 
   grafana:
     image: grafana/grafana:13.2.4
     environment:
       GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER}
-      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD}
+      # Hậu tố __FILE: Grafana đọc mật khẩu từ file secret thay vì biến môi trường.
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana_admin
       GF_USERS_ALLOW_SIGN_UP: "false"
+    secrets:
+      - source: grafana_admin
+        target: grafana_admin
     volumes:
       - grafana_data:/var/lib/grafana
     # Cổng 3001 nằm trong danh sách bị luật DOCKER-USER chặn theo nguồn (xem ghi chú ở prometheus).
@@ -189,8 +318,14 @@ services:
       replicas: 1
       placement:
         constraints: [node.role == manager]
+      resources:
+        limits:
+          memory: 256M
 
-  # Trạng thái database: dùng chính tài khoản trong MONGO_URI.
+  # Trạng thái database. Dùng user capstone_exporter (role clusterMonitor, chỉ đọc số liệu)
+  # chứ không còn dùng root. Exporter không đọc được URI từ file (image không có shell để
+  # bọc lệnh), nên URI vẫn đi qua biến môi trường — chấp nhận được vì user này không đọc
+  # được dữ liệu app và không ghi được gì.
   mongodb-exporter:
     image: percona/mongodb_exporter:0.53.0
     # 0.5x đổi giao diện dòng lệnh: --collect-all/--discovering-mode KHÔNG còn (truyền
@@ -199,12 +334,15 @@ services:
     # đang truy vấn; --collector.diagnosticdata bật nhóm số liệu như bản cũ.
     command: ["--compatible-mode", "--collector.diagnosticdata"]
     environment:
-      MONGODB_URI: ${MONGO_URI}
+      MONGODB_URI: ${MONGO_EXPORTER_URI}
     networks: [capstone]
     deploy:
       replicas: 1
       placement:
         constraints: [node.role == worker]
+      resources:
+        limits:
+          memory: 128M
 
   blackbox-exporter:
     image: prom/blackbox-exporter:v0.29.0
@@ -217,6 +355,9 @@ services:
       replicas: 1
       placement:
         constraints: [node.role == manager]
+      resources:
+        limits:
+          memory: 64M
 
   # global: mỗi node một container -> đo đúng phần cứng của từng máy.
   # Cổng publish kiểu host để Prometheus scrape theo IP của từng node.
@@ -231,6 +372,9 @@ services:
       # device properties" mỗi lần khởi động. Thư mục thật của host đã có sẵn qua mount /
       # ở /host/root (bind mount của Docker là đệ quy) — chỉ cần trỏ cờ vào đó.
       - --path.udev.data=/host/root/run/udev/data
+      # Thư mục textfile: service mongo-backup ghi metric backup (thời điểm backup tốt gần nhất,
+      # kích thước, kết quả khôi phục thử) vào đây. Role common tạo thư mục trên cả hai node.
+      - --collector.textfile.directory=/host/root{{ node_exporter_textfile_dir }}
     volumes:
       - /proc:/host/proc:ro
       - /sys:/host/sys:ro
@@ -242,6 +386,9 @@ services:
     networks: [capstone]
     deploy:
       mode: global
+      resources:
+        limits:
+          memory: 64M
 
   cadvisor:
     image: gcr.io/cadvisor/cadvisor:v0.55.1
@@ -257,6 +404,9 @@ services:
     networks: [capstone]
     deploy:
       mode: global
+      resources:
+        limits:
+          memory: 256M
 
   # ------------------------------- quản trị -------------------------------
   # UI + API Portainer. CHỈ mở trên mạng host-only (http://192.168.56.10:9000),
@@ -295,6 +445,9 @@ services:
       replicas: 1
       placement:
         constraints: [node.role == manager]
+      resources:
+        limits:
+          memory: 256M
       restart_policy:
         condition: any
 
@@ -309,6 +462,9 @@ services:
     networks: [capstone]
     deploy:
       mode: global
+      resources:
+        limits:
+          memory: 128M
       restart_policy:
         condition: any
 
@@ -322,12 +478,20 @@ services:
     # Image đã có ENTRYPOINT ["cloudflared","--no-autoupdate"] -> không lặp lại cờ đó.
     command: tunnel run
     environment:
-      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN}
+      # Đọc token từ file secret (cờ --token-file, có từ cloudflared 2025.x; đã đối chiếu mã
+      # nguồn 2026.10.1: đọc file rồi TrimSpace).
+      TUNNEL_TOKEN_FILE: /run/secrets/cloudflare_tunnel_token
+    secrets:
+      - source: cloudflare_tunnel_token
+        target: cloudflare_tunnel_token
     networks: [capstone]
     deploy:
       replicas: 1
       placement:
         constraints: [node.role == manager]
+      resources:
+        limits:
+          memory: 128M
       restart_policy:
         condition: any
 {% endif %}
@@ -357,3 +521,12 @@ configs:
   grafana_dashboard_capstone:
     name: {{ stack_name }}_grafana_dashboard_capstone_${CFG_GRAFANA_DASHBOARD_CAPSTONE:?chay qua deploy.sh}
     file: ./grafana/dashboards/capstone-overview.json
+  prometheus_alerts:
+    name: {{ stack_name }}_prometheus_alerts_${CFG_PROMETHEUS_ALERTS:?chay qua deploy.sh}
+    file: ./alerts.yml
+  alertmanager_yml:
+    name: {{ stack_name }}_alertmanager_yml_${CFG_ALERTMANAGER_YML:?chay qua deploy.sh}
+    file: ./alertmanager.yml
+  backup_sh:
+    name: {{ stack_name }}_backup_sh_${CFG_BACKUP_SH:?chay qua deploy.sh}
+    file: ./scripts/backup.sh
