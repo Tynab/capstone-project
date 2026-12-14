@@ -131,7 +131,7 @@ jobs:
       # Build vào docker cục bộ trước (load: true), quét bằng Trivy, xanh mới push. Trước đây
       # image được push thẳng, lỗ hổng trong base image hay thư viện hệ thống không ai thấy.
       - name: Build backend
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ./backend
           load: true
@@ -142,7 +142,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=backend
 
       - name: Build frontend
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ./frontend
           load: true
