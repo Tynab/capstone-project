@@ -1,11 +1,13 @@
 # node:24-slim (glibc) chứ không phải alpine: bcrypt là native addon, trên musl
 # thường phải build lại từ source và dễ vỡ khi thiếu toolchain.
-FROM node:24-slim AS deps
+# Base image chốt theo digest: tag node:24-slim trôi theo mỗi bản vá, chốt digest thì build
+# lặp lại được và Dependabot (docker) mở PR khi có digest mới.
+FROM node:24-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8 AS deps
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 
-FROM node:24-slim
+FROM node:24-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8
 ENV NODE_ENV=production
 # Mã nguồn mặc định 8001 khi thiếu PORT; đặt 8000 ngay trong image để image tự
 # nhất quán với EXPOSE bên dưới (đã gặp thật: thiếu biến -> app nghe 8001, map
@@ -17,6 +19,8 @@ COPY . .
 # Không chạy bằng root: container bị chiếm cũng không có quyền trong image.
 USER node
 EXPOSE 8000
+# Cổng metric Prometheus (/metrics), chỉ trong mạng overlay, không qua nginx/tunnel.
+EXPOSE 9464
 
 # Healthcheck bằng chính Node (fetch có sẵn từ Node 18): image node:24-slim
 # KHÔNG có wget lẫn curl, nên healthcheck kiểu wget sẽ luôn fail và container

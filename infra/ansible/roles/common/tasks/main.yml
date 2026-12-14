@@ -80,11 +80,42 @@
     state: present
     update_cache: true
 
+# Xoay vòng log container. Mặc định Docker dùng json-file KHÔNG giới hạn: log của mọi container
+# lớn dần tới khi đầy đĩa VM (mà mongo, prometheus cùng nằm trên đĩa đó). 10MB x 3 file mỗi
+# container là đủ để xem sự cố gần đây; log dài hạn thì nên đưa về hệ thống log riêng.
+# Chỉ áp cho container TẠO SAU khi docker khởi động lại — task swarm cũ giữ cấu hình cũ tới lần
+# được thay (deploy kế tiếp). Không bật live-restore: tuỳ chọn đó không dùng được với swarm.
+- name: Cấu hình log driver của Docker (xoay vòng log)
+  copy:
+    dest: /etc/docker/daemon.json
+    content: |
+      {
+        "log-driver": "json-file",
+        "log-opts": {
+          "max-size": "10m",
+          "max-file": "3"
+        }
+      }
+    owner: root
+    group: root
+    mode: "0644"
+  notify: khởi động lại docker
+
 - name: Bật docker
   service:
     name: docker
     state: started
     enabled: true
+
+# node-exporter (collector textfile) đọc metric backup từ đây; mongo-backup chạy trên manager
+# nhưng tạo trên cả hai node vì node-exporter là global và bind mount cần thư mục có sẵn.
+- name: Tạo thư mục textfile cho node-exporter
+  file:
+    path: "{{ node_exporter_textfile_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
 
 # Ansible đang chạy bằng user vagrant; thêm group docker chỉ có tác dụng cho
 # phiên đăng nhập MỚI, nên mọi lệnh docker về sau trong playbook đều dùng become.

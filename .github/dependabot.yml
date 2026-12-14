@@ -1,0 +1,27 @@
+# Dependabot mở PR khi dependency có bản mới hoặc có lỗ hổng. Bản minor/patch gom thành
+# một PR mỗi hệ sinh thái mỗi tuần để không ngập PR; bản major vẫn tách riêng để đọc kỹ.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directories: ["/backend", "/frontend", "/e2e"]
+    schedule: { interval: weekly, day: monday, timezone: Asia/Ho_Chi_Minh }
+    open-pull-requests-limit: 5
+    groups:
+      npm-minor-patch:
+        update-types: [minor, patch]
+
+  # Digest base image trong Dockerfile (node, nginx).
+  - package-ecosystem: docker
+    directories: ["/backend", "/frontend"]
+    schedule: { interval: weekly, day: monday, timezone: Asia/Ho_Chi_Minh }
+    groups:
+      docker-base:
+        update-types: [minor, patch]
+
+  # SHA của các action trong .github/workflows (comment # vX.Y.Z được cập nhật theo).
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule: { interval: weekly, day: monday, timezone: Asia/Ho_Chi_Minh }
+    groups:
+      actions:
+        update-types: [minor, patch]

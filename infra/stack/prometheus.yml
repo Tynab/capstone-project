@@ -1,5 +1,16 @@
 global:
   scrape_interval: 15s
+  evaluation_interval: 15s
+
+# Luật cảnh báo (alerts.yml) và nơi gửi (alertmanager). Trước đây không có hai khối này nên
+# Prometheus chỉ đo mà không báo cho ai.
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
 
 scrape_configs:
   # node-exporter/cAdvisor chạy mode global và publish cổng kiểu host, nên mỗi
@@ -32,3 +43,16 @@ scrape_configs:
         target_label: instance
       - target_label: __address__
         replacement: blackbox-exporter:9115
+
+  # Metric của chính backend (số request, độ trễ, DB còn kết nối không) ở cổng 9464 riêng.
+  # tasks.backend phân giải ra IP TỪNG replica (khác tên `backend` là VIP cân bằng tải), nên
+  # mỗi replica là một target và mất một replica thì thấy ngay.
+  - job_name: backend
+    dns_sd_configs:
+      - names: ["tasks.backend"]
+        type: A
+        port: 9464
+
+  - job_name: alertmanager
+    static_configs:
+      - targets: ["alertmanager:9093"]

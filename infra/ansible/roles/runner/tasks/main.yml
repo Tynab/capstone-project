@@ -15,24 +15,42 @@
     create_home: true
   become: true
 
-- name: Lấy bản runner mới nhất (khi không ghim phiên bản)
+# Lấy thông tin release (bản mới nhất, hoặc đúng bản ghim) — cần cả khi ghim phiên bản vì
+# checksum SHA-256 của bộ cài nằm trong ghi chú release.
+- name: Lấy thông tin release runner
   uri:
-    url: https://api.github.com/repos/actions/runner/releases/latest
+    url: >-
+      https://api.github.com/repos/actions/runner/releases/{{
+      'latest' if runner_version | length == 0 else 'tags/v' ~ runner_version }}
     return_content: true
   register: runner_release
   become: false
-  when:
-    - not runner_registered.stat.exists
-    - runner_version | length == 0
+  when: not runner_registered.stat.exists
 
 - name: Chốt phiên bản runner sẽ cài
   set_fact:
-    # .get() chứ không phải .json: lần chạy thứ hai task lấy bản mới nhất bị SKIP
+    # .get() chứ không phải .json: lần chạy thứ hai task lấy release bị SKIP
     # (runner đã đăng ký), khi đó runner_release không có khoá 'json' và truy cập
     # thẳng sẽ làm playbook đổ.
     runner_effective_version: >-
       {{ runner_version if runner_version | length > 0
          else ((runner_release | default({})).get('json', {}).get('tag_name', '') | regex_replace('^v', '')) }}
+    # Ghi chú release của actions/runner có dòng
+    #   <!-- BEGIN SHA linux-x64 -->HEX<!-- END SHA linux-x64 -->
+    # Lấy HEX đó để kiểm bộ cài trước khi giải nén và chạy bằng root.
+    runner_sha256: >-
+      {{ (((runner_release | default({})).get('json', {}).get('body', '')
+          | regex_findall('BEGIN SHA linux-x64 -->([0-9a-f]{64})<!--')) + ['']) | first }}
+  when: not runner_registered.stat.exists
+
+- name: Dừng nếu không tìm thấy checksum của bộ cài
+  assert:
+    that: runner_sha256 | length == 64
+    fail_msg: >-
+      Không đọc được SHA-256 của actions-runner-linux-x64 {{ runner_effective_version }} trong
+      ghi chú release. Không cài runner chưa kiểm — xem
+      https://github.com/actions/runner/releases rồi ghim runner_version nếu cần.
+  when: not runner_registered.stat.exists
 
 # Dọn bản runner của lần chạy dở dang trước (chưa đăng ký xong) — nếu không,
 # `creates: config.sh` sẽ bỏ qua bước tải và ta giữ lại đúng bản cũ đã hỏng.
@@ -53,9 +71,20 @@
     mode: "0755"
   become: true
 
-- name: Tải bộ cài runner
+# Tải về file tạm KÈM checksum rồi mới giải nén: trước đây unarchive giải nén thẳng từ URL,
+# bộ cài bị tráo trên đường đi vẫn được cài và chạy với quyền root (installdependencies.sh).
+- name: Tải bộ cài runner (kiểm SHA-256)
+  get_url:
+    url: "https://github.com/actions/runner/releases/download/v{{ runner_effective_version }}/actions-runner-linux-x64-{{ runner_effective_version }}.tar.gz"
+    dest: "/tmp/actions-runner-{{ runner_effective_version }}.tar.gz"
+    checksum: "sha256:{{ runner_sha256 }}"
+    mode: "0644"
+  become: true
+  when: not runner_registered.stat.exists
+
+- name: Giải nén bộ cài runner
   unarchive:
-    src: "https://github.com/actions/runner/releases/download/v{{ runner_effective_version }}/actions-runner-linux-x64-{{ runner_effective_version }}.tar.gz"
+    src: "/tmp/actions-runner-{{ runner_effective_version }}.tar.gz"
     dest: "{{ runner_dir }}"
     remote_src: true
     owner: "{{ runner_user }}"

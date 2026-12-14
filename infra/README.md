@@ -256,24 +256,58 @@ admin với đúng mật khẩu đó.
 | Trạng thái stack | `vagrant ssh manager -c "sudo docker stack services capstone"` |
 | Deploy tay một tag (rollback) | `vagrant ssh manager -c "sudo /opt/capstone/deploy.sh abc1234"` (tag = 7 ký tự đầu của SHA commit, đúng như job `build` đặt — không có tiền tố `sha-`) |
 | Rollback qua GitHub (runner phải online) | `gh workflow run deploy.yml -f image_tag=abc1234` — workflow **Deploy** (`.github/workflows/deploy.yml`) gọi chính `deploy.sh` ở dòng trên với tag đó |
-| Provision có kéo ảnh về `:latest` không | **Có** — `deploy.sh` không truyền tag sẽ deploy `${BACKEND_REPO}:latest`; CI thì luôn ghim tag 7 ký tự đầu của SHA (vd `abc1234`). Muốn giữ đúng bản đang chạy thì truyền tag như dòng trên |
+| Provision có kéo ảnh về `:latest` không | **Không**, khi đã từng deploy: `deploy.sh` ghi tag vừa deploy xanh vào `/opt/capstone/state/deployed_tag`, gọi không kèm tag thì dùng lại tag đó. Chỉ lần cài đầu (chưa có file) mới dùng `:latest` |
 | Lấy mật khẩu lab (Grafana, Portainer, Mongo, JWT, token tunnel) | cmd: `"%ProgramFiles%\Vagrant\bin\vagrant.exe" ssh manager -c "sudo cat /opt/capstone/.env"` · PowerShell: `& "$env:ProgramFiles\Vagrant\bin\vagrant.exe" ssh manager -c "sudo cat /opt/capstone/.env"` |
 | Đăng ký lại runner khi token cũ hết hạn | `$env:RUNNER_TOKEN = (gh api -X POST repos/Tynab/capstone-project/actions/runners/registration-token --jq .token); cd infra; vagrant provision --provision-with ansible` |
 
-**Sao lưu MongoDB trước khi `destroy`** — `destroy.ps1` (Mode vm/full) tự chạy bước này
+**Sao lưu MongoDB tự động** — service `capstone_mongo-backup` (chạy trên manager) mỗi ngày
+lúc 02:00 giờ Việt Nam chạy `mongodump`, **khôi phục thử** bản dump vào một mongod tạm, đếm
+document, rồi mới giữ lại file `infra/backups/mongo-<ngày-giờ>.archive.gz` (thư mục chia sẻ
+`/vagrant`, nên file nằm luôn trên máy Windows; đã có trong `.gitignore`). Giữ 7 bản gần nhất
+và 4 bản Chủ nhật. Kết quả mỗi lượt thành metric `mongo_backup_*`; cảnh báo `BackupFailed` /
+`BackupStale` (quá 26 giờ không có bản tốt) bắn khi có vấn đề.
+
+```bash
+# Xem lượt backup gần nhất
+vagrant ssh manager -c "sudo docker service logs --tail 30 capstone_mongo-backup"
+# Khôi phục một bản (GHI ĐÈ dữ liệu hiện tại — dừng backend trước nếu cần)
+vagrant ssh manager -c 'sudo bash -c ". /opt/capstone/.env; docker run --rm -i --network capstone -v /vagrant/infra/backups:/b:ro mongo:8.0.40 mongorestore --uri=\"\$MONGO_URI\" --archive=/b/<file>.archive.gz --gzip --drop"'
+```
+
+**Sao lưu tay trước khi `destroy`** — `destroy.ps1` (Mode vm/full) tự chạy bước này
 và ghi kết quả về `infra/backup-mongo-<ngày>.gz`; lệnh dưới dành cho khi cần chạy tay
 (cũng cần trước khi dọn Mode `state`, vốn không tự backup). Chạy từ Git Bash, file ghi
 thẳng về máy Windows (KHÔNG ghi vào `/tmp` của VM: `destroy` xoá luôn, tưởng có backup mà mất):
 
 ```bash
 cd infra
-vagrant ssh manager -c 'sudo bash -c ". /opt/capstone/.env; docker run --rm --network capstone mongo:6 mongodump --uri=\"\$MONGO_URI\" --archive --gzip"' > backup-mongo.gz
+vagrant ssh manager -c 'sudo bash -c ". /opt/capstone/.env; docker run --rm --network capstone mongo:8.0.40 mongodump --uri=\"\$MONGO_URI\" --archive --gzip"' > backup-mongo.gz
 gzip -t backup-mongo.gz && echo "backup hop le, kich thuoc: $(du -h backup-mongo.gz | cut -f1)"
 ```
 
 Chú ý **đừng** đi tìm container `capstone_mongo` trên manager để `docker exec`: service này bị
 ghim vào **worker**, nên `docker ps` trên manager không thấy nó (đã gặp thật khi thử lệnh này).
-Cách trên chạy một container `mongo:6` tạm trong overlay network và trỏ thẳng vào service `mongo`.
+Cách trên chạy một container `mongo` tạm trong overlay network và trỏ thẳng vào service `mongo`.
+
+**Nâng MongoDB 6 → 8** — `deploy.sh` tự làm khi thấy featureCompatibilityVersion cũ: backup
+`infra/backups/pre-upgrade-*.archive.gz`, chuyển image sang 7.0, đặt FCV 7.0, rồi 8.0 và FCV
+8.0. Chỉ chạy một lần (FCV đã là 8.0 thì bỏ qua). Mongo không cho hạ FCV 8.0 về 6.0, nên
+muốn quay lại 6 thì phải khôi phục từ bản pre-upgrade.
+
+**User MongoDB riêng** — backend kết nối bằng `capstone_app` (chỉ `readWrite` DB `todo`),
+mongodb-exporter bằng `capstone_exporter` (chỉ `clusterMonitor`). Root chỉ dùng cho quản trị,
+backup và `destroy.ps1`. `deploy.sh` tạo/cập nhật hai user này mỗi lần chạy.
+
+**Bí mật** — mật khẩu Mongo, JWT, Grafana và token tunnel đi vào container bằng docker secret
+(`/run/secrets/...`), không còn nằm trong `docker inspect` hay `docker service inspect`.
+`/opt/capstone/.env` vẫn giữ bản gốc cho `destroy.ps1` và để tra mật khẩu.
+
+**Cảnh báo** — Prometheus có luật ở `infra/stack/alerts.yml` (site chết, Mongo chết, backend
+mất DB, tỉ lệ 5xx, độ trễ, đĩa/RAM, backup) và gửi qua Alertmanager về Mailpit
+(`http://192.168.56.10:8025`). Muốn nhận mail/Telegram thật: sửa `infra/stack/alertmanager.yml`.
+
+**Log container** — Docker xoay vòng log json-file 10 MB × 3 file mỗi container
+(`/etc/docker/daemon.json`, role `common`), đĩa VM không còn đầy vì log.
 
 ## Xử lý sự cố
 
