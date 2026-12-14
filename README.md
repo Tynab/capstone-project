@@ -45,7 +45,7 @@ Công khai qua **Cloudflare Tunnel** (bật/gỡ bằng một biến trong `infr
 | Thành phần | Công nghệ | Vai trò |
 |---|---|---|
 | [frontend/](frontend/) | React 18 + Vite + Tailwind, phục vụ bằng nginx | Giao diện; nginx proxy `/api` sang backend nên cùng origin, không cần CORS |
-| [backend/](backend/) | Express 4 + Mongoose 6 (ESM), JWT | API: user, task, quên/đặt lại mật khẩu; rate limit theo IP |
+| [backend/](backend/) | Express 4 + Mongoose 9 (ESM), JWT | API: user, task, quên/đặt lại mật khẩu; rate limit theo IP |
 | [infra/](infra/) | Vagrant + Ansible → Docker Swarm | Dựng 2 VM, cài Docker, join swarm, sinh secret, deploy stack, cài runner |
 | [e2e/](e2e/) | Node + mongodb-memory-server + puppeteer-core | Test trên hạ tầng thật: 49 khẳng định tầng API + 14 khẳng định qua Chrome |
 | [.github/workflows/](.github/workflows/) | GitHub Actions | Pipeline test → build → deploy |
