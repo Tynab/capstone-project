@@ -72,21 +72,12 @@ app.use(
 //db config
 // (Không truyền options nữa: `useNewUrlParser` đã bị Mongoose 6 bỏ và bị bỏ qua im
 // lặng — để lại chỉ gây hiểu nhầm là còn tác dụng.)
-mongoose.connect(
-  process.env.MONGO_URI,
-  async (err) => {
-    if (err) {
-      // Không mở cổng khi chưa có DB. Trước đây server vẫn listen nên nó trông như
-      // đang chạy, trong khi mọi request cần DB đều treo hoặc lỗi 500 khó hiểu.
-      // Thoát hẳn để Docker/hệ thống giám sát thấy container chết và khởi động lại.
-      //
-      // Lưu ý: callback này chỉ chạy sau serverSelectionTimeoutMS của Mongoose
-      // (mặc định 30s), nên khi DB không tới được thì phải chờ ~30s mới thấy thoát.
-      // Đừng hạ timeout này xuống thấp: trong docker-compose, container API thường
-      // khởi động trước khi Mongo sẵn sàng, hạ xuống sẽ làm container chết lặp.
-      logger.error("Không kết nối được MongoDB:", err.message);
-      process.exit(1);
-    }
+//
+// Từ Mongoose 7, connect() không nhận callback nữa (ném lỗi nếu truyền) mà trả về
+// Promise. Dùng then(onConnected, onError) chứ không dùng .catch(): lỗi phát sinh
+// BÊN TRONG onConnected không được rơi vào nhánh "Không kết nối được MongoDB".
+mongoose.connect(process.env.MONGO_URI).then(
+  async () => {
     logger.info("DB Connected");
 
     // Cảnh báo sớm nếu DB còn dữ liệu theo schema cũ (userId kiểu chuỗi): những task
@@ -137,5 +128,17 @@ mongoose.connect(
 
     //listen
     app.listen(port, () => logger.info(`Listening on localhost:${port}`));
+  },
+  (err) => {
+    // Không mở cổng khi chưa có DB. Trước đây server vẫn listen nên nó trông như
+    // đang chạy, trong khi mọi request cần DB đều treo hoặc lỗi 500 khó hiểu.
+    // Thoát hẳn để Docker/hệ thống giám sát thấy container chết và khởi động lại.
+    //
+    // Lưu ý: nhánh này chỉ chạy sau serverSelectionTimeoutMS của Mongoose
+    // (mặc định 30s), nên khi DB không tới được thì phải chờ ~30s mới thấy thoát.
+    // Đừng hạ timeout này xuống thấp: trong docker-compose, container API thường
+    // khởi động trước khi Mongo sẵn sàng, hạ xuống sẽ làm container chết lặp.
+    logger.error("Không kết nối được MongoDB:", err.message);
+    process.exit(1);
   }
 );

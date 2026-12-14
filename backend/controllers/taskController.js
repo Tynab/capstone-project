@@ -97,7 +97,7 @@ const updateTask = async (req, res) => {
     const updated = await taskModel.findOneAndUpdate(
       { _id: id, userId: req.user.id },
       { $set: { completed } },
-      { new: true }
+      { returnDocument: "after" }
     );
     if (!updated) {
       return res.status(404).json({ message: "Task not found" });
