@@ -122,7 +122,7 @@ const resetPassword = async (req, res) => {
         // tăng tokenVersion -> mọi JWT đã phát hành trước đó hết hiệu lực, kể cả token bị đánh cắp
         $inc: { tokenVersion: 1 },
       },
-      { new: true }
+      { returnDocument: "after" }
     );
     if (!user) {
       return res.status(400).json({ message: "Invalid or expired token" });

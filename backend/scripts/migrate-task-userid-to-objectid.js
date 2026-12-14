@@ -18,7 +18,7 @@ const run = async () => {
     process.exit(1);
   }
 
-  await mongoose.connect(process.env.MONGO_URI, { useNewUrlParser: true });
+  await mongoose.connect(process.env.MONGO_URI);
   const tasks = mongoose.connection.collection("tasks");
 
   const pending = await tasks.countDocuments({ userId: { $type: "string" } });
